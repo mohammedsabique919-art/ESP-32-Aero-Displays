@@ -1,0 +1,391 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Arduino_GFX_Library.h>
+#include <math.h>
+
+// Built-in display on the Waveshare ESP32-S3-Touch-LCD-1.69.
+
+// Forward declarations
+bool writeImu(uint8_t reg, uint8_t value);
+bool readImu(uint8_t reg, uint8_t *buffer, size_t count);
+bool beginImu();
+bool readImuRaw(float &accelPitch, float &accelRoll, float &gyroPitchRate, float &gyroRollRate);
+bool calibrateImu();
+void drawTextCentered(const String &text, int y, uint16_t color, uint8_t size);
+void drawHorizon(float pitch, float roll, bool stale);
+void drawCalibrationScreen(int percentDone, bool unstable);
+
+// ---- Pin map (per Waveshare's official pinout for this board) ----
+constexpr int LCD_DC = 4;
+constexpr int LCD_CS = 5;
+constexpr int LCD_SCLK = 6;   // LCD_CLK
+constexpr int LCD_MOSI = 7;   // LCD_DIN
+constexpr int LCD_RST = 8;
+constexpr int LCD_BL = 15;
+
+// Built-in QMI8658 motion sensor. Shares the I2C bus with the touch controller.
+constexpr int IMU_SDA = 11;
+constexpr int IMU_SCL = 10;
+constexpr uint8_t IMU_ADDRESS_A = 0x6B; // Fixed address on this board.
+constexpr uint8_t IMU_ADDRESS_B = 0x6A; // Kept as a fallback, harmless if unused.
+constexpr uint8_t QMI_WHO_AM_I = 0x00;
+constexpr uint8_t QMI_EXPECTED_ID = 0x05;
+constexpr uint8_t QMI_CTRL1 = 0x02;
+constexpr uint8_t QMI_CTRL2 = 0x03;
+constexpr uint8_t QMI_CTRL3 = 0x04;
+constexpr uint8_t QMI_CTRL7 = 0x08; // Sensor enable register - required or accel/gyro stay in standby.
+constexpr uint8_t QMI_AX_L = 0x35;  // Accel (6 bytes) immediately followed by gyro (6 bytes).
+
+constexpr int SCREEN_W = 240;
+constexpr int SCREEN_H = 280;
+constexpr int HORIZON_Y = 142;
+constexpr float DEG_PER_RAD = 57.2957795F;
+constexpr float COMPLEMENTARY_ALPHA = 0.80F; // Weight given to gyro-integrated angle.
+constexpr uint32_t HUD_PERIOD_MS = 50; // About 20 updates each second.
+constexpr uint8_t STALE_FAILURE_THRESHOLD = 10; // ~0.5 s of consecutive read failures.
+
+// ±8 g accel range -> 4096 counts/g. ±512 dps gyro range -> 64 counts/dps.
+constexpr float ACCEL_SENSITIVITY = 4096.0F;
+constexpr float GYRO_SENSITIVITY = 64.0F;
+
+// The gyro's roll-rate axis reads with the opposite polarity to the
+// accelerometer's roll angle on this board. Left uncorrected, the two
+// fight each other in the complementary filter: the gyro term (95% weight)
+// pulls the reading the wrong way immediately, and only the slow 5% accel
+// term drags it back to the true value, which shows up as a multi-second
+// lag on roll specifically. Flip this to +1.0F if roll instead snaps
+// instantly in the wrong direction and never corrects.
+constexpr float GYRO_ROLL_SIGN = -1.0F;
+constexpr float GYRO_PITCH_SIGN =-1.0F; // Flip to -1.0F only if pitch shows the same symptom.
+
+// ---- Power-up "zero" calibration ----
+// Whatever attitude the model happens to be sitting in when it is powered on
+// becomes the zero-pitch / zero-roll reference, and the gyro's own zero-rate
+// bias is measured at the same time. This deliberately does NOT assume the
+// model is perfectly level at power-up - it just remembers "this is level"
+// for whatever position it was in, which is what a bench/field power-up
+// calibration on an RC HUD needs.
+// Back-to-back reads with no inserted delay between them - each I2C
+// transaction costs well under 1 ms, so 40 samples finish in a few tens of
+// milliseconds rather than the 1.5+ seconds a per-sample delay would cost.
+constexpr int CALIBRATION_SAMPLE_COUNT = 40;
+constexpr float CALIBRATION_ACCEL_STD_LIMIT = 1.5F;  // degrees
+constexpr float CALIBRATION_GYRO_STD_LIMIT = 3.0F;   // degrees/second
+
+// ESP32-S3 uses the FSPI bus identifier; VSPI exists only on older ESP32 variants.
+// Explicit RGB565 colours avoid relying on library-specific shorthand names.
+constexpr uint16_t COLOR_BLACK = 0x0000;
+constexpr uint16_t COLOR_WHITE = 0xFFFF;
+constexpr uint16_t COLOR_BLUE = 0x001F;
+constexpr uint16_t COLOR_DARK_GREEN = 0x0320;
+constexpr uint16_t COLOR_YELLOW = 0xFFE0;
+constexpr uint16_t COLOR_RED = 0xF800;
+constexpr uint16_t COLOR_LIGHT_GREY = 0xC618;
+constexpr uint16_t COLOR_ORANGE = 0xFD20;
+
+Arduino_DataBus *bus = new Arduino_ESP32SPI(LCD_DC, LCD_CS, LCD_SCLK, LCD_MOSI, GFX_NOT_DEFINED, FSPI);
+Arduino_GFX *display = new Arduino_ST7789(bus, LCD_RST, 0, true, SCREEN_W, SCREEN_H, 0, 20, 0, 0);
+// Offscreen framebuffer (uses the board's onboard PSRAM). Every draw call
+// below writes into RAM only; a single flush() at the end of each frame
+// pushes the whole finished picture to the panel in one burst, instead of
+// the panel showing each shape as it is drawn - that partial-draw visibility
+// is what flicker actually is on this kind of transfer.
+Arduino_Canvas *gfx = new Arduino_Canvas(SCREEN_W, SCREEN_H, display);
+
+uint8_t imuAddress = 0;
+bool imuReady = false;
+float rollDeg = 0.0F;
+float pitchDeg = 0.0F;
+uint32_t lastHudUpdate = 0;
+uint8_t consecutiveFailures = 0;
+
+// Calibration results, applied to every subsequent reading.
+float pitchOffsetDeg = 0.0F;
+float rollOffsetDeg = 0.0F;
+float gyroPitchBiasDps = 0.0F;
+float gyroRollBiasDps = 0.0F;
+
+bool writeImu(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(imuAddress);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool readImu(uint8_t reg, uint8_t *buffer, size_t count) {
+  Wire.beginTransmission(imuAddress);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  size_t received = Wire.requestFrom(static_cast<int>(imuAddress), static_cast<int>(count));
+  if (received != count) return false;
+  for (size_t i = 0; i < count; ++i) buffer[i] = Wire.read();
+  return true;
+}
+
+bool beginImu() {
+  for (uint8_t candidate : {IMU_ADDRESS_A, IMU_ADDRESS_B}) {
+    Wire.beginTransmission(candidate);
+    if (Wire.endTransmission() == 0) {
+      imuAddress = candidate;
+      break;
+    }
+  }
+  if (imuAddress == 0) return false;
+
+  uint8_t id = 0;
+  if (!readImu(QMI_WHO_AM_I, &id, 1)) return false;
+  if (id != QMI_EXPECTED_ID) return false; // ACKed but isn't actually a QMI8658.
+
+  // 0x60: automatic address increment enabled. 0x23: ±8 g, ODR per datasheet.
+  // 0x53: ±512 dps, ODR per datasheet. 0x03: enable both accelerometer and gyroscope.
+  return writeImu(QMI_CTRL1, 0x60) && writeImu(QMI_CTRL2, 0x23) &&
+         writeImu(QMI_CTRL3, 0x53) && writeImu(QMI_CTRL7, 0x03);
+}
+
+// Returns RAW accelerometer-derived angles (degrees) and gyroscope rates (deg/s),
+// with no calibration offsets applied. Used both by calibration itself and,
+// after subtracting the stored offsets/bias, by the main loop.
+bool readImuRaw(float &accelPitch, float &accelRoll, float &gyroPitchRate, float &gyroRollRate) {
+  uint8_t raw[12];
+  if (!readImu(QMI_AX_L, raw, sizeof(raw))) return false;
+
+  const int16_t axRaw = static_cast<int16_t>((raw[1] << 8) | raw[0]);
+  const int16_t ayRaw = static_cast<int16_t>((raw[3] << 8) | raw[2]);
+  const int16_t azRaw = static_cast<int16_t>((raw[5] << 8) | raw[4]);
+  const int16_t gxRaw = static_cast<int16_t>((raw[7] << 8) | raw[6]);
+  const int16_t gyRaw = static_cast<int16_t>((raw[9] << 8) | raw[8]);
+
+  const float ax = axRaw / ACCEL_SENSITIVITY;
+  const float ay = ayRaw / ACCEL_SENSITIVITY;
+  const float az = azRaw / ACCEL_SENSITIVITY;
+
+  // Axis mapping swapped versus the datasheet-typical formula: on this board's
+  // physical IMU orientation, the raw X/Y axes come out rotated 90 degrees
+  // relative to the aircraft's roll/pitch axes, which is what made roll show
+  // up as pitch (and vice versa) on the horizon. Swapping which raw axis
+  // feeds which output corrects it without touching anything else.
+  accelPitch = -atan2f(ax, az) * DEG_PER_RAD;
+  accelRoll = atan2f(-ay, sqrtf(ax * ax + az * az)) * DEG_PER_RAD;
+  gyroPitchRate = GYRO_PITCH_SIGN * gyRaw / GYRO_SENSITIVITY;
+  gyroRollRate = GYRO_ROLL_SIGN * gxRaw / GYRO_SENSITIVITY;
+
+  return isfinite(accelPitch) && isfinite(accelRoll);
+}
+
+// Samples the IMU for CALIBRATION_SAMPLE_COUNT readings, averages them to get
+// the power-up "zero" reference and the gyro's zero-rate bias, and checks the
+// spread of the samples to catch the model being bumped/moved mid-calibration.
+// Returns true once a stable set of offsets has been captured; on repeated
+// instability it still applies the best attempt it got so the HUD isn't stuck
+// on the splash screen forever, but the caller is told via the return value
+// and can show a warning.
+bool calibrateImu() {
+  static float pitchSamples[CALIBRATION_SAMPLE_COUNT];
+  static float rollSamples[CALIBRATION_SAMPLE_COUNT];
+  static float gyroPitchSamples[CALIBRATION_SAMPLE_COUNT];
+  static float gyroRollSamples[CALIBRATION_SAMPLE_COUNT];
+
+  // Single pass, back-to-back - no inserted delay and no blocking retry loop.
+  // Worst case this costs a few tens of milliseconds, not seconds.
+  int collected = 0;
+  while (collected < CALIBRATION_SAMPLE_COUNT) {
+    float ap, ar, gp, gr;
+    if (readImuRaw(ap, ar, gp, gr)) {
+      pitchSamples[collected] = ap;
+      rollSamples[collected] = ar;
+      gyroPitchSamples[collected] = gp;
+      gyroRollSamples[collected] = gr;
+      ++collected;
+    }
+  }
+
+  float pitchSum = 0, rollSum = 0, gyroPitchSum = 0, gyroRollSum = 0;
+  for (int i = 0; i < CALIBRATION_SAMPLE_COUNT; ++i) {
+    pitchSum += pitchSamples[i];
+    rollSum += rollSamples[i];
+    gyroPitchSum += gyroPitchSamples[i];
+    gyroRollSum += gyroRollSamples[i];
+  }
+  const float pitchMean = pitchSum / CALIBRATION_SAMPLE_COUNT;
+  const float rollMean = rollSum / CALIBRATION_SAMPLE_COUNT;
+  const float gyroPitchMean = gyroPitchSum / CALIBRATION_SAMPLE_COUNT;
+  const float gyroRollMean = gyroRollSum / CALIBRATION_SAMPLE_COUNT;
+
+  float pitchVar = 0, gyroPitchVar = 0;
+  for (int i = 0; i < CALIBRATION_SAMPLE_COUNT; ++i) {
+    pitchVar += (pitchSamples[i] - pitchMean) * (pitchSamples[i] - pitchMean);
+    gyroPitchVar += (gyroPitchSamples[i] - gyroPitchMean) * (gyroPitchSamples[i] - gyroPitchMean);
+  }
+  const float pitchStd = sqrtf(pitchVar / CALIBRATION_SAMPLE_COUNT);
+  const float gyroPitchStd = sqrtf(gyroPitchVar / CALIBRATION_SAMPLE_COUNT);
+
+  pitchOffsetDeg = pitchMean;
+  rollOffsetDeg = rollMean;
+  gyroPitchBiasDps = gyroPitchMean;
+  gyroRollBiasDps = gyroRollMean;
+
+  // Returned only so the caller can show a one-line warning; the offsets
+  // above are used either way instead of blocking on a resample.
+  return pitchStd <= CALIBRATION_ACCEL_STD_LIMIT && gyroPitchStd <= CALIBRATION_GYRO_STD_LIMIT;
+}
+
+void drawTextCentered(const String &text, int y, uint16_t color, uint8_t size) {
+  gfx->setTextSize(size);
+  gfx->setTextColor(color);
+  int16_t x1, y1;
+  uint16_t width, height;
+  gfx->getTextBounds(text, 0, y, &x1, &y1, &width, &height);
+  gfx->setCursor((SCREEN_W - width) / 2, y);
+  gfx->print(text);
+}
+
+void drawCalibrationScreen(int percentDone, bool unstable) {
+  gfx->fillScreen(COLOR_BLACK);
+  drawTextCentered("TEJAS", 60, COLOR_WHITE, 2);
+
+  if (unstable) {
+    drawTextCentered("Movement detected", 120, COLOR_ORANGE, 2);
+    drawTextCentered("Hold model still - retrying", 150, COLOR_LIGHT_GREY, 1);
+    return;
+  }
+
+  drawTextCentered("Calibrating zero position", 120, COLOR_LIGHT_GREY, 1);
+  drawTextCentered("Keep model still", 145, COLOR_LIGHT_GREY, 1);
+
+  // Simple progress bar.
+  const int barX = 40, barY = 175, barW = SCREEN_W - 80, barH = 14;
+  gfx->drawRect(barX, barY, barW, barH, COLOR_WHITE);
+  const int fillW = (barW - 4) * constrain(percentDone, 0, 100) / 100;
+  gfx->fillRect(barX + 2, barY + 2, fillW, barH - 4, COLOR_YELLOW);
+  drawTextCentered(String(percentDone) + "%", barY + barH + 12, COLOR_WHITE, 1);
+  gfx->flush();
+}
+
+void drawHorizon(float pitch, float roll, bool stale) {
+  gfx->fillScreen(COLOR_BLACK);
+
+  // Pitch moves the horizon by two display pixels per degree; roll tilts it.
+  const float limitedPitch = constrain(pitch, -35.0F, 35.0F);
+  const float limitedRoll = constrain(roll, -60.0F, 60.0F);
+  const float rollRad = limitedRoll / DEG_PER_RAD;
+  const float slope = tanf(rollRad);
+  const int centerY = HORIZON_Y + static_cast<int>(limitedPitch * 2.0F);
+  const int leftY = centerY + static_cast<int>(slope * (SCREEN_W / 2));
+  const int rightY = centerY - static_cast<int>(slope * (SCREEN_W / 2));
+
+  // Sky and ground are filled with slanted lines so the display remains legible outdoors.
+  for (int x = 0; x < SCREEN_W; ++x) {
+    const int lineY = centerY - static_cast<int>(slope * (x - SCREEN_W / 2));
+    if (lineY > 0) gfx->drawFastVLine(x, 0, min(lineY, SCREEN_H), COLOR_BLUE);
+    if (lineY < SCREEN_H) gfx->drawFastVLine(x, max(lineY, 0), SCREEN_H - max(lineY, 0), COLOR_DARK_GREEN);
+  }
+  gfx->drawLine(0, leftY, SCREEN_W - 1, rightY, COLOR_WHITE);
+
+  // Fixed aircraft symbol in the middle.
+  gfx->drawLine(82, HORIZON_Y, 112, HORIZON_Y, COLOR_YELLOW);
+  gfx->drawLine(128, HORIZON_Y, 158, HORIZON_Y, COLOR_YELLOW);
+  gfx->drawLine(112, HORIZON_Y, 120, HORIZON_Y + 7, COLOR_YELLOW);
+  gfx->drawLine(128, HORIZON_Y, 120, HORIZON_Y + 7, COLOR_YELLOW);
+
+  // Fixed pitch-reference lines around the aircraft symbol.
+  gfx->setTextSize(1);
+  for (int degrees = -30; degrees <= 30; degrees += 10) {
+    if (degrees == 0) continue;
+    const int y = HORIZON_Y - degrees * 2;
+    if (y < 25 || y > SCREEN_H - 25) continue;
+    gfx->drawFastHLine(96, y, 48, COLOR_WHITE);
+    gfx->setTextColor(COLOR_WHITE);
+    gfx->setCursor(72, y - 4);
+    gfx->print(abs(degrees));
+    gfx->setCursor(160, y - 4);
+    gfx->print(abs(degrees));
+  }
+
+  // Top roll scale; marker stays at the top while the scale is easy to read.
+  gfx->drawFastHLine(70, 28, 100, COLOR_WHITE);
+  for (int d = -60; d <= 60; d += 15) {
+    const float angle = (d - limitedRoll) / DEG_PER_RAD;
+    const int x = 120 + static_cast<int>(angle * 50.0F);
+    if (x >= 70 && x <= 170) gfx->drawFastVLine(x, 28, (d % 30 == 0) ? 8 : 4, COLOR_WHITE);
+  }
+  gfx->fillTriangle(120, 20, 115, 27, 125, 27, COLOR_YELLOW);
+
+  drawTextCentered("TEJAS", 4, COLOR_WHITE, 1);
+  drawTextCentered("P " + String(pitch, 0) + "  R " + String(roll, 0), 252, COLOR_WHITE, 2);
+
+  if (stale) {
+    drawTextCentered("IMU DATA STALE", 270, COLOR_ORANGE, 1);
+  } else {
+    drawTextCentered("Made in India", 270, COLOR_LIGHT_GREY, 1);
+  }
+  gfx->flush();
+}  
+
+void setup() {
+  pinMode(LCD_BL, OUTPUT);
+  digitalWrite(LCD_BL, HIGH);
+  display->begin(40000000); // Initializes the physical panel and SPI speed.
+  gfx->begin();             // Allocates the offscreen framebuffer (PSRAM).
+  gfx->fillScreen(COLOR_BLACK);
+  drawTextCentered("TEJAS", 105, COLOR_WHITE, 2);
+  drawTextCentered("Starting sensor...", 135, COLOR_LIGHT_GREY, 1);
+  gfx->flush();
+
+  Wire.begin(IMU_SDA, IMU_SCL);
+  Wire.setClock(400000);
+  imuReady = beginImu();
+  if (!imuReady) {
+    gfx->fillScreen(COLOR_RED);
+    drawTextCentered("IMU NOT FOUND", 118, COLOR_WHITE, 2);
+    drawTextCentered("Check board version", 148, COLOR_WHITE, 1);
+    gfx->flush();
+    return;
+  }
+
+  // Whatever attitude the model is in right now becomes level (0, 0) on the HUD,
+  // and the gyro's own bias is captured at the same time. calibrateImu() no
+  // longer blocks on retries, so this adds only a few tens of milliseconds.
+  const bool stableCalibration = calibrateImu();
+  pitchDeg = 0.0F;
+  rollDeg = 0.0F;
+
+  lastHudUpdate = millis();
+  drawHorizon(pitchDeg, rollDeg, false);
+  if (!stableCalibration) {
+    // Best-effort offsets were still captured and are already in use;
+    // this is informational only, shown without pausing the HUD.
+    drawTextCentered("Calibration marginal - recheck on ground", 270, COLOR_ORANGE, 1);
+  }
+}
+
+void loop() {
+  if (!imuReady) return;
+  const uint32_t now = millis();
+  if (now - lastHudUpdate < HUD_PERIOD_MS) return;
+  const float dt = (now - lastHudUpdate) / 1000.0F;
+  lastHudUpdate = now;
+
+  float accelPitch, accelRoll, gyroPitchRate, gyroRollRate;
+  if (!readImuRaw(accelPitch, accelRoll, gyroPitchRate, gyroRollRate)) {
+    if (consecutiveFailures < 255) ++consecutiveFailures;
+    if (consecutiveFailures >= STALE_FAILURE_THRESHOLD) {
+      drawHorizon(pitchDeg, rollDeg, true); // Keep last good attitude, flag it as stale.
+    }
+    return;
+  }
+  consecutiveFailures = 0;
+
+  // Apply the power-up calibration: subtract the recorded zero-position offset
+  // from the accelerometer angle, and the recorded bias from the gyro rate.
+  accelPitch -= pitchOffsetDeg;
+  accelRoll -= rollOffsetDeg;
+  gyroPitchRate -= gyroPitchBiasDps;
+  gyroRollRate -= gyroRollBiasDps;
+
+  // Complementary filter: gyro integration for short-term response,
+  // accelerometer for long-term drift correction.
+  pitchDeg = COMPLEMENTARY_ALPHA * (pitchDeg + gyroPitchRate * dt) + (1.0F - COMPLEMENTARY_ALPHA) * accelPitch;
+  rollDeg = COMPLEMENTARY_ALPHA * (rollDeg + gyroRollRate * dt) + (1.0F - COMPLEMENTARY_ALPHA) * accelRoll;
+
+  drawHorizon(pitchDeg, rollDeg, false);
+}
