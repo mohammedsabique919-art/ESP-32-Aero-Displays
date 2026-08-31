@@ -1,0 +1,318 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <Arduino_GFX_Library.h>
+
+// Replace these two placeholders with the name and password of your 2.4 GHz Wi-Fi network.
+
+struct Aircraft {
+  char callsign[10];
+  float latitude;
+  float longitude;
+  float heading;
+  float distanceNm;
+  float bearing;
+};
+
+
+// Forward declarations
+float degToRad(float degrees);
+float radToDeg(float radians);
+float calculateDistanceNm(float lat1, float lon1, float lat2, float lon2);
+float calculateBearing(float lat1, float lon1, float lat2, float lon2);
+void drawTextCentered(const String &text, int y, uint16_t color, uint8_t size);
+void drawHeader();
+void drawRadar();
+void drawAircraftList();
+void drawScreen();
+bool fetchAircraft();
+bool connectWiFi();
+
+const char *WIFI_SSID = "iPhone";
+const char *WIFI_PASSWORD = "asdf,123";
+
+// Chennai, Tamil Nadu, India. The display pin values below are from Waveshare's board documentation.
+const float CENTER_LATITUDE = 12.9941f;
+const float CENTER_LONGITUDE = 80.1709f;
+const float SEARCH_RADIUS_NM = 30.0f;
+// The service receives the same 100-NM radius as the radar, so every downloaded
+// aircraft can potentially appear on screen.
+const float LATITUDE_SPAN = 1.67f;
+const float LONGITUDE_SPAN = 1.73f;
+const uint32_t REFRESH_INTERVAL_MS = 10000;
+const uint8_t MAX_AIRCRAFT = 8;
+
+static const int LCD_DC = 4;
+static const int LCD_CS = 5;
+static const int LCD_SCLK = 6;
+static const int LCD_MOSI = 7;
+static const int LCD_RST = 8;
+static const int LCD_BL = 15;
+
+// Arduino_GFX uses 16-bit RGB565 colours. Define the colours used by this screen.
+static constexpr uint16_t BLACK = 0x0000;
+static constexpr uint16_t WHITE = 0xFFFF;
+static constexpr uint16_t CYAN = 0x07FF;
+static constexpr uint16_t YELLOW = 0xFFE0;
+static constexpr uint16_t GREEN = 0x07E0;
+static constexpr uint16_t DARKGREEN = 0x0320;
+static constexpr uint16_t DARKGREY = 0x7BEF;
+static constexpr uint16_t LIGHTGREY = 0xC618;
+
+Arduino_DataBus *displayBus = new Arduino_ESP32SPI(
+  LCD_DC, LCD_CS, LCD_SCLK, LCD_MOSI, GFX_NOT_DEFINED);
+Arduino_GFX *tft = new Arduino_ST7789(
+  displayBus, LCD_RST, 0, true, 240, 280, 0, 20, 0, 0);
+
+Aircraft aircraft[MAX_AIRCRAFT];
+uint8_t aircraftCount = 0;
+uint32_t lastRefresh = 0;
+String statusText = "Starting";
+
+float degToRad(float degrees) {
+  return degrees * PI / 180.0f;
+}
+
+float radToDeg(float radians) {
+  return radians * 180.0f / PI;
+}
+
+float calculateDistanceNm(float lat1, float lon1, float lat2, float lon2) {
+  const float earthRadiusM = 6371000.0f;
+  const float dLat = degToRad(lat2 - lat1);
+  const float dLon = degToRad(lon2 - lon1);
+  const float a = sinf(dLat * 0.5f) * sinf(dLat * 0.5f) +
+                  cosf(degToRad(lat1)) * cosf(degToRad(lat2)) *
+                  sinf(dLon * 0.5f) * sinf(dLon * 0.5f);
+  const float meters = earthRadiusM * 2.0f * atan2f(sqrtf(a), sqrtf(1.0f - a));
+  return meters / 1852.0f;
+}
+
+float calculateBearing(float lat1, float lon1, float lat2, float lon2) {
+  const float dLon = degToRad(lon2 - lon1);
+  const float y = sinf(dLon) * cosf(degToRad(lat2));
+  const float x = cosf(degToRad(lat1)) * sinf(degToRad(lat2)) -
+                  sinf(degToRad(lat1)) * cosf(degToRad(lat2)) * cosf(dLon);
+  return fmodf(radToDeg(atan2f(y, x)) + 360.0f, 360.0f);
+}
+
+void drawTextCentered(const String &text, int y, uint16_t color, uint8_t size) {
+  tft->setTextSize(size);
+  tft->setTextColor(color, BLACK);
+  const int16_t width = text.length() * 6 * size;
+  tft->setCursor((240 - width) / 2, y);
+  tft->print(text);
+}
+
+void drawHeader() {
+  tft->fillScreen(BLACK);
+  drawTextCentered("MAA FLIGHT RADAR", 8, CYAN, 2);
+  tft->drawFastHLine(10, 28, 220, DARKGREY);
+}
+
+void drawRadar() {
+  const int cx = 120;
+  const int cy = 105;
+  const int radius = 62;
+
+  tft->drawCircle(cx, cy, radius, DARKGREEN);
+  tft->drawCircle(cx, cy, radius / 2, DARKGREEN);
+  tft->drawFastHLine(cx - radius, cy, radius * 2, DARKGREEN);
+  tft->drawFastVLine(cx, cy - radius, radius * 2, DARKGREEN);
+  drawTextCentered("N", cy - radius - 12, GREEN, 2);
+  tft->fillCircle(cx, cy, 3, WHITE);
+
+  for (uint8_t i = 0; i < aircraftCount; ++i) {
+    const float scaled = min(aircraft[i].distanceNm / SEARCH_RADIUS_NM, 1.0f);
+    const float angle = degToRad(aircraft[i].bearing - 90.0f);
+    const int x = cx + static_cast<int>(cosf(angle) * radius * scaled);
+    const int y = cy + static_cast<int>(sinf(angle) * radius * scaled);
+    tft->fillTriangle(x, y - 4, x - 3, y + 3, x + 3, y + 3, YELLOW);
+  }
+}
+
+void drawAircraftList() {
+  tft->fillRect(4, 174, 232, 102, BLACK);
+
+  if (aircraftCount == 0) {
+    tft->setTextSize(2);
+    tft->setTextColor(WHITE, BLACK);
+    tft->setCursor(10, 192);
+    tft->print(statusText);
+    return;
+  }
+
+  // Original larger text: the lower area shows the first four aircraft.
+  tft->setTextSize(2);
+  for (uint8_t i = 0; i < aircraftCount && i < 4; ++i) {
+    char line[36];
+    snprintf(line, sizeof(line), "%.9s %3.0fnm %03.0f", aircraft[i].callsign,
+             aircraft[i].distanceNm, aircraft[i].heading);
+    tft->setTextColor(i == 0 ? YELLOW : WHITE, BLACK);
+    tft->setCursor(8, 178 + i * 24);
+    tft->print(line);
+  }
+}
+
+void drawScreen() {
+  drawHeader();
+  drawRadar();
+  drawTextCentered("RANGE 30 NM", 158, LIGHTGREY, 2);
+  drawAircraftList();
+}
+
+bool fetchAircraft() {
+  aircraftCount = 0;
+  WiFiClientSecure client;
+  client.setInsecure();  // The public service has no certificate stored on the board.
+  HTTPClient http;
+
+  // adsb.fi documents this public endpoint for aircraft around a point.
+  // Its distance value is in nautical miles and the v3 reply stores aircraft in "ac".
+  const String url = "https://opendata.adsb.fi/api/v3/lat/" +
+                     String(CENTER_LATITUDE, 4) + "/lon/" +
+                     String(CENTER_LONGITUDE, 4) + "/dist/" +
+                     String(SEARCH_RADIUS_NM, 0);
+
+  if (!http.begin(client, url)) {
+    statusText = "Cannot start web request";
+    return false;
+  }
+
+  // Identify this as a small device requesting JSON. A service gateway may
+  // otherwise return a web page instead of the API response.
+  http.setTimeout(15000);
+  http.addHeader("Accept", "application/json");
+  http.addHeader("User-Agent", "ChennaiFlightRadar/1.1");
+  const int responseCode = http.GET();
+  Serial.printf("Flight API HTTP status: %d\n", responseCode);
+  if (responseCode != HTTP_CODE_OK) {
+    if (responseCode == 429) {
+      statusText = "Flight service busy";
+    } else if (responseCode == 401 || responseCode == 403) {
+      statusText = "Flight service blocked";
+    } else {
+      statusText = "Flight error " + String(responseCode);
+    }
+    http.end();
+    return false;
+  }
+
+  const String response = http.getString();
+  http.end();
+  if (response.length() == 0) {
+    statusText = "Flight service sent nothing";
+    return false;
+  }
+
+  // Some public API gateways send valid JSON as text/plain. Check the body,
+  // not the optional Content-Type header, before rejecting the reply.
+  const int firstContent = response.indexOf('{');
+  if (firstContent < 0 || response.substring(0, firstContent).indexOf('<') >= 0) {
+    statusText = "Flight service sent web page";
+    return false;
+  }
+
+  DynamicJsonDocument document(192 * 1024);
+  const DeserializationError error = deserializeJson(document, response.substring(firstContent));
+  if (error) {
+    if (error == DeserializationError::NoMemory) {
+      statusText = "Flight reply too large";
+    } else if (error == DeserializationError::InvalidInput) {
+      statusText = "Flight reply is not JSON";
+    } else {
+      statusText = "Flight data timed out";
+    }
+    return false;
+  }
+
+  JsonVariant aircraftValue = document["ac"];
+  if (aircraftValue.isNull()) {
+    statusText = "Flight feed format changed";
+    return false;
+  }
+  if (!aircraftValue.is<JsonArray>()) {
+    statusText = "Flight service format changed";
+    return false;
+  }
+
+  for (JsonVariant aircraftJson : aircraftValue.as<JsonArray>()) {
+    if (aircraftCount >= MAX_AIRCRAFT) {
+      break;
+    }
+    if (aircraftJson["lat"].isNull() || aircraftJson["lon"].isNull()) {
+      continue;
+    }
+
+    Aircraft candidate{};
+    const char *rawCallsign = aircraftJson["flight"] | "UNKNOWN";
+    snprintf(candidate.callsign, sizeof(candidate.callsign), "%.9s", rawCallsign);
+    candidate.latitude = aircraftJson["lat"].as<float>();
+    candidate.longitude = aircraftJson["lon"].as<float>();
+    candidate.heading = aircraftJson["track"] | 0.0f;
+    candidate.distanceNm = calculateDistanceNm(
+      CENTER_LATITUDE, CENTER_LONGITUDE, candidate.latitude, candidate.longitude);
+    candidate.bearing = calculateBearing(
+      CENTER_LATITUDE, CENTER_LONGITUDE, candidate.latitude, candidate.longitude);
+
+    if (candidate.distanceNm <= SEARCH_RADIUS_NM) {
+      aircraft[aircraftCount++] = candidate;
+    }
+  }
+
+  statusText = aircraftCount ? "" : "No aircraft in range";
+  return true;
+}
+
+bool connectWiFi() {
+  statusText = "Connecting to ATC";
+  drawScreen();
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  const uint32_t started = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+    delay(250);
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    statusText = "Wi-Fi not connected";
+    return false;
+  }
+  return true;
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LCD_BL, OUTPUT);
+  digitalWrite(LCD_BL, HIGH);
+  tft->begin();
+  tft->fillScreen(BLACK);
+
+  if (connectWiFi()) {
+    statusText = "Loading flight data";
+    drawScreen();
+    fetchAircraft();
+    lastRefresh = millis();
+  }
+  drawScreen();
+}
+
+void loop() {
+  if (WiFi.status() != WL_CONNECTED) {
+    connectWiFi();
+    drawScreen();
+    delay(1000);
+    return;
+  }
+
+  if (millis() - lastRefresh >= REFRESH_INTERVAL_MS) {
+    statusText = "Refreshing";
+    drawScreen();
+    fetchAircraft();
+    lastRefresh = millis();
+    drawScreen();
+  }
+}
